@@ -1,0 +1,726 @@
+diff --git a/backend/open_webui/models/chats.py b/backend/open_webui/models/chats.py
+index 36934b9..140f9ba 100644
+--- a/backend/open_webui/models/chats.py
++++ b/backend/open_webui/models/chats.py
+@@ -1203,7 +1203,13 @@ class ChatTable:
+             existing_meta = existing_meta if isinstance(existing_meta, dict) else {}
+             incoming_meta = message.get('meta')
+             if isinstance(incoming_meta, dict):
+-                if set(incoming_meta) <= {'voice', 'run_id', 'response_started_at', 'response_ended_at'}:
++                if set(incoming_meta) <= {
++                    'voice',
++                    'run_id',
++                    'response_started_at',
++                    'response_ended_at',
++                    'steered_messages',
++                }:
+                     message = {**message, 'meta': {**existing_meta, **incoming_meta}}
+                 else:
+                     message = {
+@@ -1211,7 +1217,13 @@ class ChatTable:
+                         'meta': {
+                             **{
+                                 key: existing_meta[key]
+-                                for key in ('voice', 'run_id', 'response_started_at', 'response_ended_at')
++                                for key in (
++                                    'voice',
++                                    'run_id',
++                                    'response_started_at',
++                                    'response_ended_at',
++                                    'steered_messages',
++                                )
+                                 if key in existing_meta
+                             },
+                             **incoming_meta,
+diff --git a/backend/open_webui/utils/middleware.py b/backend/open_webui/utils/middleware.py
+index 550f3d6..4cccf38 100644
+--- a/backend/open_webui/utils/middleware.py
++++ b/backend/open_webui/utils/middleware.py
+@@ -2700,6 +2700,15 @@ async def process_chat_payload(request, form_data, user, metadata, model):
+             folder = None
+ 
+         if folder and folder.data:
++            folder_tool_ids = folder.data.get('tool_ids')
++            if isinstance(folder_tool_ids, list):
++                folder_tool_ids = [
++                    tool_id for tool_id in folder_tool_ids if isinstance(tool_id, str) and tool_id.strip()
++                ]
++                if folder_tool_ids:
++                    form_data['tool_ids'] = list(
++                        dict.fromkeys([*(form_data.get('tool_ids') or []), *folder_tool_ids])
++                    )
+             if 'system_prompt' in folder.data:
+                 form_data = await apply_system_prompt_to_body(folder.data['system_prompt'], form_data, metadata, user)
+             if 'files' in folder.data:
+@@ -6675,11 +6684,46 @@ async def streaming_chat_response_handler(response, ctx):
+                     if final_answer_requested:
+                         await emit_message_error(round_error or 'The provider requested tools after tool use stopped.')
+                         break
+-                    # The user sent a message meanwhile: stop here, and it is answered next with these results.
++                    # A message the user sent meanwhile steers the next model step. Internal
++                    # messages and attachments still end this reply and are answered next.
++                    steering_text = None
+                     if is_saved_chat_id(metadata.get('chat_id')) and await ChatMessages.has_queued_message(
+                         metadata['chat_id'], metadata['message_id']
+                     ):
+-                        break
++                        from open_webui.utils.subagents import consume_queued_messages_for_steering
++
++                        try:
++                            steered_messages = await consume_queued_messages_for_steering(
++                                metadata['chat_id'], user.id, metadata['message_id']
++                            )
++                        except Exception:
++                            log.exception('Failed to take queued messages for steering in chat %s', metadata['chat_id'])
++                            steered_messages = []
++                        if not steered_messages:
++                            break
++                        steering_text = '\n\n'.join(
++                            message.get('content', '') for message in steered_messages if message.get('content')
++                        ).strip() or None
++                        if steering_text:
++                            try:
++                                await event_emitter(
++                                    {
++                                        'type': 'chat:steered',
++                                        'data': {
++                                            'reply_id': metadata['message_id'],
++                                            'messages': [
++                                                {
++                                                    'id': message.get('id'),
++                                                    'content': message.get('content', ''),
++                                                    'timestamp': message.get('timestamp'),
++                                                }
++                                                for message in steered_messages
++                                            ],
++                                        },
++                                    }
++                                )
++                            except Exception:
++                                log.debug('Failed to emit steering update for chat %s', metadata['chat_id'])
+ 
+                     try:
+                         new_form_data = {
+@@ -6695,6 +6739,14 @@ async def streaming_chat_response_handler(response, ctx):
+                                 raw=True,
+                                 reasoning_format=get_reasoning_format(model),
+                             )
++                            if steering_text:
++                                new_form_data['messages'] = [
++                                    *new_form_data['messages'],
++                                    {
++                                        'role': 'user',
++                                        'content': f'[User steering mid-run]\n{steering_text}',
++                                    },
++                                ]
+                             new_form_data['previous_response_id'] = last_response_id
+                         else:
+                             tool_messages = convert_output_to_messages(
+@@ -6722,6 +6774,13 @@ async def streaming_chat_response_handler(response, ctx):
+ 
+                             user_prompt = get_last_user_message_item(form_data['messages'])
+                             messages = [*messages, *tool_messages]
++                            if steering_text:
++                                messages.append(
++                                    {
++                                        'role': 'user',
++                                        'content': f'[User steering mid-run]\n{steering_text}',
++                                    }
++                                )
+ 
+                             if image_urls:
+                                 messages.append(
+diff --git a/backend/open_webui/utils/subagents.py b/backend/open_webui/utils/subagents.py
+index b35632c..b9c86a5 100644
+--- a/backend/open_webui/utils/subagents.py
++++ b/backend/open_webui/utils/subagents.py
+@@ -207,6 +207,69 @@ async def get_queued_messages(chat_id: str, user_id: str, reply_id: str) -> list
+     return [message for message in queued if message['meta'].get('type') == queued[0]['meta'].get('type')]
+ 
+ 
++async def consume_queued_messages_for_steering(chat_id: str, user_id: str, reply_id: str) -> list[dict]:
++    """Take the user's queued messages under a running reply into its current run.
++
++    Returns the consumed user messages oldest first, or [] when there is nothing the running
++    step can take (for example attachments, which wait for a normal queued turn). The messages
++    are removed from the chat so the background handler cannot answer them twice; their text
++    is recorded on the reply in meta.steered_messages.
++    """
++    async with _parent_locks.setdefault(chat_id, asyncio.Lock()):
++        async with Chats._chat_transaction(chat_id) as (session, chat):
++            if not chat or chat.user_id != user_id:
++                return []
++            messages = await ChatMessages.get_messages_map_by_chat_id(chat_id, db=session) or {}
++            reply = messages.get(reply_id)
++            if not reply or reply.get('role') != 'assistant':
++                return []
++            queued = [
++                message
++                for message in messages.values()
++                if message.get('role') == 'user'
++                and message.get('parentId') == reply_id
++                and (message.get('meta') or {}).get('status') == 'pending'
++                and is_read_while_working(message.get('meta') or {})
++            ]
++            if not queued:
++                return []
++            kind = (queued[0].get('meta') or {}).get('type')
++            queued = [
++                message
++                for message in queued
++                if (message.get('meta') or {}).get('type') == kind
++                and (message.get('meta') or {}).get('internal') is not True
++            ]
++            if not queued or any(message.get('files') for message in queued):
++                return []
++            queued.sort(key=lambda message: (message.get('timestamp') or 0, message.get('id') or ''))
++            queued_ids = {message['id'] for message in queued if message.get('id')}
++            if not queued_ids:
++                return []
++            now = int(time.time())
++            steered = [
++                {
++                    'id': message['id'],
++                    'content': message.get('content', ''),
++                    'timestamp': now,
++                }
++                for message in queued
++            ]
++            meta = dict(reply.get('meta') or {})
++            meta['steered_messages'] = [*(meta.get('steered_messages') or []), *steered]
++            reply['meta'] = meta
++            reply['childrenIds'] = [
++                child_id for child_id in (reply.get('childrenIds') or []) if child_id not in queued_ids
++            ]
++            for message_id in queued_ids:
++                messages.pop(message_id, None)
++            await ChatMessages.delete_message_ids_by_chat_id(chat_id, queued_ids, db=session)
++            await ChatMessages.upsert_message(
++                reply_id, chat_id, reply.get('user_id') or chat.user_id, reply, db=session
++            )
++            return queued
++
++
+ async def has_upcoming_reply(request: Request, user_id: str, chat_id: str, message_id: str) -> bool:
+     """Whether this reply is followed by another without the user writing: a subagent or a command has yet to
+     report, or a message is waiting."""
+diff --git a/src/lib/components/chat/Chat.svelte b/src/lib/components/chat/Chat.svelte
+index bb5d050..cd2b4af 100644
+--- a/src/lib/components/chat/Chat.svelte
++++ b/src/lib/components/chat/Chat.svelte
+@@ -175,6 +175,7 @@
+ 	import Banner from '../common/Banner.svelte';
+ 	import MessageInput from '$lib/components/chat/MessageInput.svelte';
+ 	import Messages from '$lib/components/chat/Messages.svelte';
++	import SourceRail from './Messages/SourceRail.svelte';
+ 	import Navbar from '$lib/components/chat/Navbar.svelte';
+ 	import ChatStatus from './ChatStatus.svelte';
+ 	import { createChatThreads } from './threads';
+@@ -2302,6 +2303,22 @@
+ 					} else {
+ 						message.done = true;
+ 					}
++				} else if (type === 'chat:steered') {
++					const steered = data?.messages ?? [];
++					const removedIds = new Set(steered.map((item: any) => item.id).filter(Boolean));
++					message.meta = {
++						...(message.meta ?? {}),
++						steered_messages: [...(message.meta?.steered_messages ?? []), ...steered]
++					};
++					if (removedIds.size) {
++						message.childrenIds = (message.childrenIds ?? []).filter(
++							(childId: string) => !removedIds.has(childId)
++						);
++						for (const removedId of removedIds) delete history.messages[removedId];
++					}
++					history.messages[event.message_id] = message;
++					history = history;
++					return;
+ 				} else if (type === 'chat:message:delta' || type === 'message') {
+ 					message.content += data.content;
+ 				} else if (type === 'chat:message' || type === 'replace') {
+@@ -5781,7 +5798,13 @@
+ 				);
+ 		}
+ 
+-		const toolIds = [...selectedToolIds];
++		// Folder-scoped connectors/tools apply to every chat in the folder; the backend
++		// also merges the folder's tool_ids so API turns get the same selection.
++		const projectToolIds = [
++			...(chatFolder?.data?.tool_ids ?? []),
++			...($selectedFolder?.data?.tool_ids ?? [])
++		].filter((id: unknown): id is string => typeof id === 'string' && !!id);
++		const toolIds = [...new Set([...selectedToolIds, ...projectToolIds])];
+ 
+ 		// The backend applies the skill loading setting to menu-selected skills.
+ 		// Keep mentions in the message so the backend can resolve them.
+@@ -6425,6 +6448,20 @@
+ 		if (res && $chatId === id) chat = res;
+ 	};
+ 
++	const setEffortMode = (mode: 'search' | 'research') => {
++		const target = mode === 'research' ? 'deepseek-research' : 'deepseek-search';
++		if (!($models ?? []).some((model) => model.id === target)) return;
++		atSelectedModel = undefined;
++		if (equal(selectedModels, [target])) return;
++		selectedModels = [target];
++		saveControls(selectedModels);
++		saveSessionSelectedModels();
++	};
++
++	const setEffortDepth = async (depth: string) => {
++		await saveChatVariables({ research_depth: depth });
++	};
++
+ 	const MAX_DRAFT_LENGTH = 5000;
+ 	let saveDraftTimeout: ReturnType<typeof setTimeout> | null = null;
+ 	// chatIdProp is empty for chats started from the home page (URL set via replaceState)
+@@ -7016,10 +7053,15 @@
+ 					{/if}
+ 					<div
+ 						id="chat-pane"
+-						class="flex min-h-0 flex-col flex-auto z-10 w-full @container {embeddedCollapsed
++						class="flex min-h-0 flex-row flex-auto z-10 w-full @container {embeddedCollapsed
+ 							? 'overflow-visible'
+-							: 'overflow-auto'}"
++							: 'overflow-hidden'}"
+ 					>
++						<div
++							class="relative flex min-h-0 min-w-0 flex-1 flex-col {embeddedCollapsed
++								? 'overflow-visible'
++								: 'overflow-auto'}"
++						>
+ 						<div class="sr-only" aria-live="polite" aria-atomic="true">{liveStatus}</div>
+ 						{#if (!embedded && $settings?.landingPageMode === 'chat' && !$selectedFolder) || (!contextOnly && createMessagesList(history, history.currentId).length > 0)}
+ 							<div
+@@ -7128,6 +7170,9 @@
+ 										{runIds}
+ 										bind:selectedModels
+ 										onModelSelect={saveControls}
++										effortDepth={chatVariables?.research_depth ?? 'Auto'}
++										onEffortModeChange={setEffortMode}
++										onEffortDepthChange={setEffortDepth}
+ 										bind:chatFiles
+ 										bind:params
+ 										onParamChange={saveParam}
+@@ -7261,6 +7306,9 @@
+ 										{runIds}
+ 										bind:selectedModels
+ 										onModelSelect={saveControls}
++										effortDepth={chatVariables?.research_depth ?? 'Auto'}
++										onEffortModeChange={setEffortMode}
++										onEffortDepthChange={setEffortDepth}
+ 										bind:chatFiles
+ 										bind:params
+ 										onParamChange={saveParam}
+@@ -7352,6 +7400,9 @@
+ 									{history}
+ 									bind:selectedModels
+ 									onModelSelect={saveControls}
++									effortDepth={chatVariables?.research_depth ?? 'Auto'}
++									onEffortModeChange={setEffortMode}
++									onEffortDepthChange={setEffortDepth}
+ 									bind:chatFiles
+ 									bind:params
+ 									onParamChange={saveParam}
+@@ -7404,6 +7455,10 @@
+ 								/>
+ 							</div>
+ 						{/if}
++						</div>
++						{#if !embedded}
++							<SourceRail history={history} chatId={$chatId} readOnly={isShared} />
++						{/if}
+ 					</div>
+ 				{/if}
+ 			</div>
+diff --git a/src/lib/components/chat/MessageInput.svelte b/src/lib/components/chat/MessageInput.svelte
+index 5e040b7..fecc9f4 100644
+--- a/src/lib/components/chat/MessageInput.svelte
++++ b/src/lib/components/chat/MessageInput.svelte
+@@ -136,6 +136,7 @@
+ 	import Skeleton from './Messages/Skeleton.svelte';
+ 	import Expand from '../icons/Expand.svelte';
+ 	import QueuedMessageItem from './MessageInput/QueuedMessageItem.svelte';
++	import EffortControl from './MessageInput/EffortControl.svelte';
+ 	import TodoList from './Messages/ResponseMessage/TodoList.svelte';
+ 	import StatusDetails from './StatusDetails.svelte';
+ 	import { getChatContext } from '$lib/components/chat/context';
+@@ -196,12 +197,21 @@
+ 	export let selectedModels: string[];
+ 	export let multipleModels = true;
+ 	export let onModelSelect: (models: string[]) => void = () => {};
++	export let effortDepth = 'Auto';
++	export let onEffortModeChange: (mode: 'search' | 'research') => void = () => {};
++	export let onEffortDepthChange: (depth: string) => void = () => {};
+ 	export let chatFiles: any[] = [];
+ 	export let params: Record<string, any> = {};
+ 	export let onParamChange: (key: string, value: unknown) => void = () => {};
+ 
+ 	let selectedModelIds = [];
+ 	$: selectedModelIds = atSelectedModel !== undefined ? [atSelectedModel.id] : selectedModels;
++	$: effortMode =
++		selectedModelIds.length === 1 && ['deepseek-search', 'deepseek-research'].includes(selectedModelIds[0])
++			? selectedModelIds[0] === 'deepseek-research'
++				? 'research'
++				: 'search'
++			: null;
+ 	$: hasChatVariables = selectedModelIds.some(
+ 		(modelId) =>
+ 			(($models ?? []).find((model) => model.id === modelId)?.info?.meta?.chat_variables_schema
+@@ -2240,6 +2250,16 @@
+ 							</div>
+ 						{/if}
+ 
++						{#if effortMode}
++							<EffortControl
++								mode={effortMode}
++								depth={effortDepth || 'Auto'}
++								disabled={disabled}
++								onModeChange={onEffortModeChange}
++								onDepthChange={onEffortDepthChange}
++							/>
++						{/if}
++
+ 						<!-- Queued messages display -->
+ 						{#if messageQueue.length > 0}
+ 							<div
+diff --git a/src/lib/components/chat/Messages/ResponseMessage.svelte b/src/lib/components/chat/Messages/ResponseMessage.svelte
+index d66664a..2bc00f4 100644
+--- a/src/lib/components/chat/Messages/ResponseMessage.svelte
++++ b/src/lib/components/chat/Messages/ResponseMessage.svelte
+@@ -1035,6 +1035,25 @@
+ 								<Error content={message?.error?.content ?? message.content} />
+ 							{/if}
+ 
++							{#if (message?.meta?.steered_messages ?? []).length > 0}
++								<div
++									class="mt-2 rounded-xl border border-base-100/80 bg-base-50/60 px-3 py-2 text-xs dark:border-base-800/60 dark:bg-base-900/40"
++									data-testid="steered-state"
++								>
++									<div class="mb-1 flex items-center gap-1.5 font-medium text-base-600 dark:text-base-300">
++										<span class="inline-block size-1.5 rounded-full bg-amber-500"></span>
++										{$i18n.t('Steered mid-run')}
++									</div>
++									<div class="flex flex-col gap-1">
++										{#each message.meta.steered_messages as item, index (item.id ?? index)}
++											<div class="whitespace-pre-wrap text-base-500 dark:text-base-400">
++												{item.content}
++											</div>
++										{/each}
++									</div>
++								</div>
++							{/if}
++
+ 							{#if citationSources && (model?.info?.meta?.capabilities?.citations ?? true)}
+ 								<Citations
+ 									bind:this={citationsElement}
+diff --git a/src/lib/components/chat/Placeholder.svelte b/src/lib/components/chat/Placeholder.svelte
+index 84170a0..a6b9c16 100644
+--- a/src/lib/components/chat/Placeholder.svelte
++++ b/src/lib/components/chat/Placeholder.svelte
+@@ -48,6 +48,9 @@
+ 	export let atSelectedModel: Model | undefined;
+ 	export let selectedModels: [''];
+ 	export let onModelSelect: (models: string[]) => void = () => {};
++	export let effortDepth = 'Auto';
++	export let onEffortModeChange: (mode: 'search' | 'research') => void = () => {};
++	export let onEffortDepthChange: (depth: string) => void = () => {};
+ 	export let chatFiles: any[] = [];
+ 	export let params: Record<string, any> = {};
+ 	export let onParamChange: (key: string, value: unknown) => void = () => {};
+@@ -187,6 +190,9 @@
+ 		{history}
+ 		bind:selectedModels
+ 		{onModelSelect}
++		{effortDepth}
++		{onEffortModeChange}
++		{onEffortDepthChange}
+ 		bind:chatFiles
+ 		bind:params
+ 		{onParamChange}
+diff --git a/src/lib/components/chat/Placeholder/FolderOverview.svelte b/src/lib/components/chat/Placeholder/FolderOverview.svelte
+index 6871bf7..8ac88c5 100644
+--- a/src/lib/components/chat/Placeholder/FolderOverview.svelte
++++ b/src/lib/components/chat/Placeholder/FolderOverview.svelte
+@@ -16,6 +16,7 @@
+ 	} from '$lib/stores/folderStates';
+ 	import type { FolderAutomation } from '$lib/apis/automations';
+ 	import { getTasks, type Task } from '$lib/apis/tasks';
++	import { getTools } from '$lib/apis/tools';
+ 	import {
+ 		getRecentFiles,
+ 		type MachineFileSearchResult,
+@@ -153,6 +154,65 @@
+ 		name: ($models ?? []).find((model) => model.id === id)?.name ?? modelNameFromId(id)
+ 	}));
+ 	$: knowledge = (folder.data?.files ?? []) as { id: string; name?: string; type?: string }[];
++	$: instructions = (folder.data?.system_prompt ?? '').trim();
++	let instructionsDraft = '';
++	let instructionsDraftFor = '';
++	$: if (`${folder.id}:${instructions}` !== instructionsDraftFor) {
++		instructionsDraftFor = `${folder.id}:${instructions}`;
++		instructionsDraft = instructions;
++	}
++	const saveInstructions = () => {
++		if (instructionsDraft.trim() !== instructions) onSave({ system_prompt: instructionsDraft });
++	};
++
++	type ToolOption = { id: string; name: string; group: 'connector' | 'tool' };
++	let availableTools: ToolOption[] = [];
++	let toolsLoaded = false;
++	let toolsLoading = false;
++	const loadAvailableTools = async () => {
++		if (toolsLoaded || toolsLoading) return;
++		toolsLoading = true;
++		try {
++			const list = await getTools(getAccessToken()).catch(() => []);
++			availableTools = (Array.isArray(list) ? list : [])
++				.filter((tool: any) => tool?.id)
++				.map((tool: any) => ({
++					id: String(tool.id),
++					name: String(tool.name || tool.id),
++					group: String(tool.id).startsWith('server:') ? ('connector' as const) : ('tool' as const)
++				}))
++				.sort(
++					(a: ToolOption, b: ToolOption) =>
++						a.group.localeCompare(b.group) || a.name.localeCompare(b.name)
++				);
++			toolsLoaded = true;
++		} finally {
++			toolsLoading = false;
++		}
++	};
++	$: selectedToolIds = ((folder.data?.tool_ids ?? []) as unknown[]).filter(
++		(id): id is string => typeof id === 'string' && !!id
++	);
++	$: toolOptions = [
++		...availableTools,
++		...selectedToolIds
++			.filter((id) => !availableTools.some((tool) => tool.id === id))
++			.map((id) => ({
++				id,
++				name: id,
++				group: (id.startsWith('server:') ? 'connector' : 'tool') as 'connector' | 'tool'
++			}))
++	];
++	$: connectorOptions = toolOptions.filter((tool) => tool.group === 'connector');
++	$: workspaceToolOptions = toolOptions.filter((tool) => tool.group === 'tool');
++	const toggleToolId = (id: string, enabled: boolean) => {
++		const current = ((folder.data?.tool_ids ?? []) as unknown[]).filter(
++			(item): item is string => typeof item === 'string' && !!item
++		);
++		const next = enabled ? [...new Set([...current, id])] : current.filter((item) => item !== id);
++		folder = { ...folder, data: { ...folder.data, tool_ids: next } };
++		onSave({ tool_ids: next });
++	};
+ 	$: directory = folder.data?.machine_id ? (folder.data?.working_directory ?? '') : '';
+ 	$: machineName =
+ 		($machines ?? []).find((machine) => machine.id === machineIdOf(folder.data))?.name ?? '';
+@@ -296,9 +356,11 @@
+ 	// A saved order wins; a group it doesn't know yet takes its default place.
+ 	const SECTIONS = [
+ 		'description',
++		'instructions',
+ 		'tasks',
+ 		'chats',
+ 		'knowledge',
++		'connectors',
+ 		'library',
+ 		'files',
+ 		'automations',
+@@ -316,25 +378,30 @@
+ 		(id) =>
+ 			({
+ 				description: !!description || !readOnly,
++				instructions: !!instructions || !readOnly,
+ 				chats: chats.length > 0,
+ 				tasks: tasks.length > 0,
+ 				library: !!library?.length,
+ 				files: files.length > 0,
+ 				automations: !!automations?.length,
+ 				models: folderModels.length > 0,
+-				knowledge: knowledge.length > 0
++				knowledge: knowledge.length > 0 || !readOnly,
++				connectors: selectedToolIds.length > 0 || !readOnly
+ 			})[id]
+ 	);
++	$: if (shownSections.includes('connectors')) void loadAvailableTools();
+ 	// Literal $i18n.t calls, so i18n:parse keeps the keys.
+ 	$: sectionLabels = {
+ 		description: $i18n.t('Description'),
++		instructions: $i18n.t('Instructions'),
+ 		chats: $i18n.t('Chats'),
+ 		tasks: $i18n.t('Tasks'),
+ 		library: $i18n.t('Library'),
+ 		files: $i18n.t('Files'),
+ 		automations: $i18n.t('Automations'),
+ 		models: $i18n.t('Models'),
+-		knowledge: $i18n.t('Knowledge')
++		knowledge: $i18n.t('Sources'),
++		connectors: $i18n.t('Connectors')
+ 	} as Record<string, string>;
+ 
+ 	const sortableSections = (node: HTMLElement, disabled: boolean) => {
+@@ -455,7 +522,10 @@
+ 	>
+ 		<div class="grid w-full gap-7 pt-1 @2xl:grid-cols-[minmax(0,1fr)_16rem]">
+ 			<div class="min-w-0">
+-				<div class="flex items-center gap-3">
++				<div class="text-[0.6875rem] font-medium uppercase tracking-[0.08em] text-base-400 dark:text-base-500">
++					{$i18n.t('Project / Space')}
++				</div>
++				<div class="mt-1 flex items-center gap-3">
+ 					{#if readOnly}
+ 						<span
+ 							class="flex size-[1.875rem] shrink-0 items-center justify-center rounded-lg bg-base-1000/[0.035] text-base-500 dark:bg-base-0/[0.06] dark:text-base-400"
+@@ -524,6 +594,28 @@
+ 											onBlur={saveDraft}
+ 										/>
+ 									{/if}
++								{:else if id === 'instructions'}
++									{#if readOnly}
++										{#if instructions}
++											<p
++												class="py-1.5 text-[0.8125rem] leading-relaxed whitespace-pre-line text-base-600 dark:text-base-300"
++											>
++												{instructions}
++											</p>
++										{:else}
++											<p class="py-1.5 text-[0.8125rem] italic text-base-400 dark:text-base-500">
++												{$i18n.t('No project instructions yet.')}
++											</p>
++										{/if}
++									{:else}
++										<Textarea
++											bind:value={instructionsDraft}
++											ariaLabel={$i18n.t('Project instructions')}
++											placeholder={$i18n.t('Add instructions applied to every chat in this project or space')}
++											className="block w-full resize-none bg-transparent py-1.5 text-[0.8125rem] leading-relaxed text-base-600 outline-hidden placeholder:text-base-400 dark:text-base-300 dark:placeholder:text-base-500"
++											onBlur={saveInstructions}
++										/>
++									{/if}
+ 								{:else if id === 'chats'}
+ 									<ul class="py-0.5">
+ 										{#each chats as chat (chat.id)}
+@@ -639,23 +731,104 @@
+ 										{/each}
+ 									</ul>
+ 								{:else if id === 'knowledge'}
+-									<ul class="py-0.5">
+-										{#each knowledge as item, index (`${item.type ?? 'file'}:${item.id ?? index}`)}
+-											<li>
+-												<button type="button" class="{groupRow} w-full" on:click={onKnowledge}>
+-													{#if item.type === 'collection'}
+-														<TeamItemIcon
+-															type="knowledge"
+-															item={{ id: item.id, name: item.name ?? '' }}
++									{#if knowledge.length > 0}
++										<ul class="py-0.5">
++											{#each knowledge as item, index (`${item.type ?? 'file'}:${item.id ?? index}`)}
++												<li>
++													<button type="button" class="{groupRow} w-full" on:click={onKnowledge}>
++														{#if item.type === 'collection'}
++															<TeamItemIcon
++																type="knowledge"
++																item={{ id: item.id, name: item.name ?? '' }}
++															/>
++														{:else}
++															<span class={railIcon}><Icon name="page" class="size-3.5" /></span>
++														{/if}
++														<span class="min-w-0 truncate">{item.name}</span>
++													</button>
++												</li>
++											{/each}
++										</ul>
++									{:else}
++										<button
++											type="button"
++											class="py-1.5 text-[0.8125rem] text-base-400 transition hover:text-base-600 dark:text-base-500 dark:hover:text-base-300"
++											on:click={onKnowledge}
++										>
++											{$i18n.t('No sources yet. Open Knowledge to attach files or collections.')}
++										</button>
++									{/if}
++								{:else if id === 'connectors'}
++									{#if readOnly}
++										{#if selectedToolIds.length > 0}
++											<ul class="py-0.5">
++												{#each toolOptions as tool (tool.id)}
++													<li class={plainRow}>
++														<span class="min-w-0 truncate">{tool.name}</span>
++														<span class="shrink-0 text-[0.625rem] uppercase text-base-400 dark:text-base-500">
++															{tool.group === 'connector' ? $i18n.t('Connector') : $i18n.t('Tool')}
++														</span>
++													</li>
++												{/each}
++											</ul>
++										{:else}
++											<p class="py-1.5 text-[0.8125rem] italic text-base-400 dark:text-base-500">
++												{$i18n.t('No connectors or tools selected.')}
++											</p>
++										{/if}
++									{:else}
++										<p class="pt-1 text-[0.75rem] leading-4 text-base-500 dark:text-base-400">
++											{$i18n.t('Connectors and tools below are available to every chat in this project or space.')}
++										</p>
++										{#if toolsLoading && !availableTools.length}
++											<p class="py-1 text-[0.75rem] text-base-400 dark:text-base-500">
++												{$i18n.t('Loading...')}
++											</p>
++										{/if}
++										{#if connectorOptions.length > 0}
++											<div class="pt-2 text-[0.625rem] font-medium uppercase tracking-wide text-base-400 dark:text-base-500">
++												{$i18n.t('Connectors')}
++											</div>
++											<div class="mt-1 flex flex-col gap-0.5">
++												{#each connectorOptions as tool (tool.id)}
++													<label class="flex cursor-pointer items-center gap-2 rounded-lg px-1 py-1 text-[0.8125rem] text-base-700 dark:text-base-300">
++														<input
++															type="checkbox"
++															class="size-3.5 accent-base-700 dark:accent-base-300"
++															checked={selectedToolIds.includes(tool.id)}
++															data-testid={`project-connector-${tool.id}`}
++															on:change={(event) => toggleToolId(tool.id, event.currentTarget.checked)}
+ 														/>
+-													{:else}
+-														<span class={railIcon}><Icon name="page" class="size-3.5" /></span>
+-													{/if}
+-													<span class="min-w-0 truncate">{item.name}</span>
+-												</button>
+-											</li>
+-										{/each}
+-									</ul>
++														<span class="min-w-0 truncate">{tool.name}</span>
++													</label>
++												{/each}
++											</div>
++										{/if}
++										{#if workspaceToolOptions.length > 0}
++											<div class="pt-2 text-[0.625rem] font-medium uppercase tracking-wide text-base-400 dark:text-base-500">
++												{$i18n.t('Tools')}
++											</div>
++											<div class="mt-1 flex flex-col gap-0.5">
++												{#each workspaceToolOptions as tool (tool.id)}
++													<label class="flex cursor-pointer items-center gap-2 rounded-lg px-1 py-1 text-[0.8125rem] text-base-700 dark:text-base-300">
++														<input
++															type="checkbox"
++															class="size-3.5 accent-base-700 dark:accent-base-300"
++															checked={selectedToolIds.includes(tool.id)}
++															data-testid={`project-tool-${tool.id}`}
++															on:change={(event) => toggleToolId(tool.id, event.currentTarget.checked)}
++														/>
++														<span class="min-w-0 truncate">{tool.name}</span>
++													</label>
++												{/each}
++											</div>
++										{/if}
++										{#if !toolsLoading && !toolOptions.length}
++											<p class="py-1 text-[0.75rem] text-base-400 dark:text-base-500">
++												{$i18n.t('No connectors or tools are available.')}
++											</p>
++										{/if}
++									{/if}
+ 								{/if}
+ 							{/if}
+ 						</section>

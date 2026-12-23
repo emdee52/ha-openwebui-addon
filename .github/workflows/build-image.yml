@@ -1,0 +1,58 @@
+name: Build and publish Open WebUI Phase 5A image
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out add-on repository
+        uses: actions/checkout@v4
+
+      - name: Clone upstream Open WebUI v0.14.3
+        run: |
+          git clone --depth 1 --branch v0.14.3 https://github.com/open-webui/open-webui.git upstream
+          git -C upstream apply "$GITHUB_WORKSPACE/patches/owui-phase5a.patch"
+          cp -r patches/new-files/src/. upstream/src/
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Build frontend
+        working-directory: upstream
+        run: |
+          npm ci --force --no-audit --no-fund
+          npm run build
+
+      - name: Prepare image context
+        run: |
+          mkdir -p image-context/backend/open_webui/utils image-context/backend/open_webui/models
+          cp -r upstream/build image-context/build
+          cp upstream/backend/open_webui/utils/middleware.py image-context/backend/open_webui/utils/
+          cp upstream/backend/open_webui/utils/subagents.py image-context/backend/open_webui/utils/
+          cp upstream/backend/open_webui/models/chats.py image-context/backend/open_webui/models/
+          cp image/ha-entrypoint.sh image-context/ha-entrypoint.sh
+          cp image/Dockerfile image-context/Dockerfile
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push image
+        run: |
+          IMAGE="ghcr.io/${{ github.repository_owner }}/open-webui-phase5a:0.14.3.5"
+          docker build -t "$IMAGE" image-context
+          docker push "$IMAGE"

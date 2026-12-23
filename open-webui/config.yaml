@@ -1,0 +1,29 @@
+name: Open WebUI (Phase 5A)
+version: "0.14.3.5"
+slug: open_webui_phase5a
+description: Custom Open WebUI v0.14.3 build with Phase 5A UX features
+url: https://github.com/emdee52/ha-openwebui-addon
+arch:
+  - amd64
+startup: application
+boot: auto
+image: ghcr.io/emdee52/open-webui-phase5a
+environment:
+  DATA_DIR: /data
+  PORT: "8080"
+ports:
+  "8080/tcp": 3001
+ports_description:
+  "8080/tcp": Open WebUI web interface
+webui: "http://[HOST]:[PORT:8080]/"
+watchdog: "http://[HOST]:[PORT:8080]/health"
+map:
+  - type: share
+    read_only: true
+options:
+  webui_secret_key: ""
+schema:
+  webui_secret_key: password
+backup: cold
+backup_exclude:
+  - cache/*

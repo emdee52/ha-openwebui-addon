@@ -1,0 +1,26 @@
+# Open WebUI Phase 5A — Home Assistant OS app
+
+Custom Open WebUI `v0.14.3` image with Phase 5A features:
+
+- Composer Search / Deep Research effort control and depth selector
+- Project/Space instructions, sources and project-scoped connectors
+- Persistent Source Rail
+- Mid-run steering for standard chat tool loops
+
+## Install on Home Assistant OS
+
+1. In Home Assistant: **Settings → Apps → App store → ⋮ → Repositories**.
+2. Add `https://github.com/emdee52/ha-openwebui-addon`.
+3. Install **Open WebUI (Phase 5A)** (amd64).
+4. Set the `webui_secret_key` option to the old container's `WEBUI_SECRET_KEY` before first start if migrating sessions. Leave empty to generate a new key under `/data`.
+5. Start the app. It listens on host port `3001` and persists data in the app's `/data` directory.
+
+The app pulls the prebuilt image `ghcr.io/emdee52/open-webui-phase5a:0.14.3.5` (see `image/` and `.github/workflows/build-image.yml`). On first start, if `/data/webui.db` is absent and `/share/openwebui-migration.tar` exists, the entrypoint extracts that archive into `/data`.
+
+## Data paths
+
+- `/data/webui.db` — SQLite database (models, prompts, tools, filter, notes, chats, provider config)
+- `/data/uploads/`, `/data/vector_db/`, `/data/tools/` — copied with the DB
+- `/data/cache/` — regenerated at runtime; excluded from backups with `backup_exclude`
+
+Keep Open WebUI branding and license files untouched per upstream `BRANDING.md` / `LICENSE`.
