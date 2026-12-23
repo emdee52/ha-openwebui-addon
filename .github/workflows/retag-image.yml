@@ -1,0 +1,34 @@
+name: Retag published image
+
+on:
+  workflow_dispatch:
+    inputs:
+      from_tag:
+        description: Existing image tag
+        required: true
+        default: "0.14.3.5"
+      to_tag:
+        description: New image tag
+        required: true
+        default: "0.14.3.6"
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  retag:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Retag and push
+        run: |
+          IMAGE="ghcr.io/${{ github.repository_owner }}/open-webui-phase5a"
+          docker pull "$IMAGE:${{ inputs.from_tag }}"
+          docker tag "$IMAGE:${{ inputs.from_tag }}" "$IMAGE:${{ inputs.to_tag }}"
+          docker push "$IMAGE:${{ inputs.to_tag }}"
