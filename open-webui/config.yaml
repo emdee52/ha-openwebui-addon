@@ -1,5 +1,5 @@
 name: Open WebUI (Phase 5A)
-version: "0.14.3.7"
+version: "0.14.3.8"
 slug: open_webui_phase5a
 description: Custom Open WebUI v0.14.3 build with Phase 5A UX features
 url: https://github.com/emdee52/ha-openwebui-addon
@@ -8,11 +8,17 @@ arch:
 startup: application
 boot: auto
 host_network: true
+ingress: true
+ingress_port: 8099
+panel_icon: mdi:robot-outline
+panel_title: Open WebUI
 environment:
   DATA_DIR: /data
   HOST: "127.0.0.1"
   PORT: "8080"
   PROXY_PORT: "3001"
+  INGRESS_BIND: "172.30.32.1"
+  INGRESS_PORT: "8099"
   WHISPER_MODEL_DIR: /data/cache/whisper/models
   SENTENCE_TRANSFORMERS_HOME: /data/cache/embedding/models
   HF_HOME: /data/cache/embedding/models
