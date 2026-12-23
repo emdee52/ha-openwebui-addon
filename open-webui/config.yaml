@@ -1,5 +1,5 @@
 name: Open WebUI (Phase 5A)
-version: "0.14.3.6"
+version: "0.14.3.7"
 slug: open_webui_phase5a
 description: Custom Open WebUI v0.14.3 build with Phase 5A UX features
 url: https://github.com/emdee52/ha-openwebui-addon
@@ -8,11 +8,11 @@ arch:
 startup: application
 boot: auto
 host_network: true
-image: ghcr.io/emdee52/open-webui-phase5a
 environment:
   DATA_DIR: /data
-  HOST: "::"
-  PORT: "3001"
+  HOST: "127.0.0.1"
+  PORT: "8080"
+  PROXY_PORT: "3001"
   WHISPER_MODEL_DIR: /data/cache/whisper/models
   SENTENCE_TRANSFORMERS_HOME: /data/cache/embedding/models
   HF_HOME: /data/cache/embedding/models
