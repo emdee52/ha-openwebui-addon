@@ -7,20 +7,22 @@ arch:
   - amd64
 startup: application
 boot: auto
+host_network: true
 image: ghcr.io/emdee52/open-webui-phase5a
 environment:
   DATA_DIR: /data
-  PORT: "8080"
+  HOST: "::"
+  PORT: "3001"
   WHISPER_MODEL_DIR: /data/cache/whisper/models
   SENTENCE_TRANSFORMERS_HOME: /data/cache/embedding/models
   HF_HOME: /data/cache/embedding/models
   TIKTOKEN_CACHE_DIR: /data/cache/tiktoken
 ports:
-  "8080/tcp": 3001
+  "3001/tcp": 3001
 ports_description:
-  "8080/tcp": Open WebUI web interface
-webui: "http://192.168.0.130:3001/"
-watchdog: "http://[HOST]:[PORT:8080]/health"
+  "3001/tcp": Open WebUI web interface
+webui: "http://[HOST]:[PORT:3001]/"
+watchdog: "http://[HOST]:[PORT:3001]/health"
 map:
   - type: share
     read_only: true
