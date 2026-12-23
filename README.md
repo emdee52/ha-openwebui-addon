@@ -17,6 +17,14 @@ Custom Open WebUI `v0.14.3` image with Phase 5A features:
 
 The app pulls the prebuilt image `ghcr.io/emdee52/open-webui-phase5a:0.14.3.5` (see `image/` and `.github/workflows/build-image.yml`). On first start, if `/data/webui.db` is absent and `/share/openwebui-migration.tar` exists, the entrypoint extracts that archive into `/data`.
 
+## Updating
+
+Bump `version` in `open-webui/config.yaml`, update the matching image tag in `.github/workflows/build-image.yml` and the add-on `image:` path, push to `main`, then use **Settings → Apps → Open WebUI (Phase 5A) → Update** (or `ha apps update 35ce22b1_open_webui_phase5a`). The workflow builds from upstream `v0.14.3` + `patches/owui-phase5a.patch` + `patches/new-files/`.
+
+## Troubleshooting HA Supervisor "no host internet connection"
+
+Home Assistant OS NetworkManager checks `http://checkonline.home-assistant.io/online.txt` (HTTP port 80). If your network blocks outbound port 80, HA reports `host_internet: false` and Supervisor blocks app install/update/rebuild even though `supervisor_internet: true`. Fix outbound port 80 on the router, or temporarily set NetworkManager's D-Bus `ConnectivityCheckEnabled` property to `false` for the install and restore it to `true` afterwards. Do not leave connectivity checks disabled.
+
 ## Data paths
 
 - `/data/webui.db` — SQLite database (models, prompts, tools, filter, notes, chats, provider config)
