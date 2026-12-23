@@ -13,13 +13,13 @@ Custom Open WebUI `v0.14.3` image with Phase 5A features:
 2. Add `https://github.com/emdee52/ha-openwebui-addon`.
 3. Install **Open WebUI (Phase 5A)** (amd64).
 4. Set the `webui_secret_key` option to the old container's `WEBUI_SECRET_KEY` before first start if migrating sessions. Leave empty to generate a new key under `/data`.
-5. Start the app. It listens on host port `3001` and persists data in the app's `/data` directory.
+5. Start the app. It listens on host port `3001` (IPv4 and IPv6) and persists data in the app's `/data` directory.
 
-The app pulls the prebuilt image `ghcr.io/emdee52/open-webui-phase5a:0.14.3.5` (see `image/` and `.github/workflows/build-image.yml`). On first start, if `/data/webui.db` is absent and `/share/openwebui-migration.tar` exists, the entrypoint extracts that archive into `/data`.
+The app builds a tiny local wrapper (`open-webui/Dockerfile`, `ha-proxy.py`, `addon-run.sh`) on top of the published image `ghcr.io/emdee52/open-webui-phase5a:0.14.3.6`, built by GitHub Actions from upstream `v0.14.3` + the Phase 5A patch (see `image/` and `.github/workflows/build-image.yml`). The wrapper listens on both `0.0.0.0:3001` and `[::]:3001` and forwards TCP to Open WebUI on `127.0.0.1:8080`, so both `http://192.168.0.130:3001` and `http://homeassistant.local:3001` work. Home Assistant's `webui` schema only allows `[HOST]`/`[PORT]` templates, so the sidebar link uses the same hostname as the HA page; the dual-stack proxy makes that hostname work. On first start, if `/data/webui.db` is absent and `/share/openwebui-migration.tar` exists, the entrypoint extracts that archive into `/data`.
 
 ## Updating
 
-Bump `version` in `open-webui/config.yaml`, update the matching image tag in `.github/workflows/build-image.yml` and the add-on `image:` path, push to `main`, then use **Settings → Apps → Open WebUI (Phase 5A) → Update** (or `ha apps update 35ce22b1_open_webui_phase5a`). The workflow builds from upstream `v0.14.3` + `patches/owui-phase5a.patch` + `patches/new-files/`.
+Bump `version` in `open-webui/config.yaml`, update the matching image tag in `.github/workflows/build-image.yml` and `open-webui/Dockerfile` (`FROM ghcr.io/emdee52/open-webui-phase5a:<tag>`), push to `main`, then use **Settings → Apps → Open WebUI (Phase 5A) → Update** (or `ha apps update 35ce22b1_open_webui_phase5a`). The workflow builds from upstream `v0.14.3` + `patches/owui-phase5a.patch` + `patches/new-files/`. If you only need to retag an already-published image without rebuilding, run the `Retag published image` workflow.
 
 ## Troubleshooting HA Supervisor "no host internet connection"
 
