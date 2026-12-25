@@ -8,7 +8,7 @@ arch:
 startup: application
 boot: auto
 host_network: true
-image: ghcr.io/emdee52/reddit-browser
+image: ghcr.io/emdee52/ha-reddit-browser
 environment:
   REDDIT_BROWSER_HOST: "127.0.0.1"
   REDDIT_BROWSER_PORT: "3011"
