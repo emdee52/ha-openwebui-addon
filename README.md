@@ -21,6 +21,10 @@ The app builds a tiny local wrapper (`open-webui/Dockerfile`, `ha-proxy.py`, `ad
 
 Bump `version` in `open-webui/config.yaml`, update the matching image tag in `.github/workflows/build-image.yml` and `open-webui/Dockerfile` (`FROM ghcr.io/emdee52/open-webui-phase5a:<tag>`), push to `main`, then use **Settings → Apps → Open WebUI (Phase 5A) → Update** (or `ha apps update 35ce22b1_open_webui_phase5a`). The workflow builds from upstream `v0.14.3` + `patches/owui-phase5a.patch` + `patches/new-files/`. If you only need to retag an already-published image without rebuilding, run the `Retag published image` workflow.
 
+## Reddit Browser Reader app
+
+The repository also provides **Reddit Browser Reader** (`reddit-browser/`, slug `35ce22b1_reddit_browser`). It runs headless Chromium via Playwright in host-network mode, listening only on `127.0.0.1:3011` with the bearer token from the `reddit_browser_token` option. Build it with the `Build and publish Reddit browser reader image` workflow (`ghcr.io/emdee52/ha-reddit-browser:1.0.0`). In Open WebUI, the `search_web` tool valve `REDDIT_BROWSER_URL` must point at `http://127.0.0.1:3011` (same token). Plain Reddit HTTP requests are blocked (`403 Blocked`), so the browser reader is required for Reddit threads.
+
 ## Troubleshooting HA Supervisor "no host internet connection"
 
 Home Assistant OS NetworkManager checks `http://checkonline.home-assistant.io/online.txt` (HTTP port 80). If your network blocks outbound port 80, HA reports `host_internet: false` and Supervisor blocks app install/update/rebuild even though `supervisor_internet: true`. Fix outbound port 80 on the router, or temporarily set NetworkManager's D-Bus `ConnectivityCheckEnabled` property to `false` for the install and restore it to `true` afterwards. Do not leave connectivity checks disabled.
