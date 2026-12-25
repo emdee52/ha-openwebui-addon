@@ -1,0 +1,18 @@
+name: Reddit Browser Reader
+version: "1.0.0"
+slug: reddit_browser
+description: Headless Chromium Reddit thread reader for Open WebUI search_web
+url: https://github.com/emdee52/ha-openwebui-addon
+arch:
+  - amd64
+startup: application
+boot: auto
+host_network: true
+image: ghcr.io/emdee52/reddit-browser
+environment:
+  REDDIT_BROWSER_HOST: "127.0.0.1"
+  REDDIT_BROWSER_PORT: "3011"
+options:
+  reddit_browser_token: ""
+schema:
+  reddit_browser_token: password
