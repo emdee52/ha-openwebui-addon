@@ -1,5 +1,5 @@
 name: Reddit Browser Reader
-version: "1.0.0"
+version: "1.1.0"
 slug: reddit_browser
 description: Headless Chromium Reddit thread reader for Open WebUI search_web
 url: https://github.com/emdee52/ha-openwebui-addon
