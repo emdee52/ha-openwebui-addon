@@ -23,7 +23,9 @@ Bump `version` in `open-webui/config.yaml`, update the matching image tag in `.g
 
 ## Reddit Browser Reader app
 
-The repository also provides **Reddit Browser Reader** (`reddit-browser/`, slug `35ce22b1_reddit_browser`). It runs headless Chromium via Playwright in host-network mode, listening only on `127.0.0.1:3011` with the bearer token from the `reddit_browser_token` option. Build it with the `Build and publish Reddit browser reader image` workflow (`ghcr.io/emdee52/ha-reddit-browser:1.0.0`). In Open WebUI, the `search_web` tool valve `REDDIT_BROWSER_URL` must point at `http://127.0.0.1:3011` (same token). Plain Reddit HTTP requests are blocked (`403 Blocked`), so the browser reader is required for Reddit threads.
+The repository also provides **Reddit Browser Reader** (`reddit-browser/`, slug `35ce22b1_reddit_browser`). It runs headless Chromium via Playwright in host-network mode, listening only on `127.0.0.1:3011` with the bearer token from the `reddit_browser_token` option. Build it with the `Build and publish Reddit browser reader image` workflow (`ghcr.io/emdee52/ha-reddit-browser:1.1.0`). In Open WebUI, the `search_web` tool valves must point at `http://127.0.0.1:3011` (same token) and use `REDDIT_BROWSER_TIMEOUT_SECONDS=90`. Plain Reddit HTTP requests are blocked (`403 Blocked`), so the browser reader is required for Reddit threads.
+
+Version 1.1.0 reads threaded comments (not a flat top-25 list): scrolls to lazy-load comments, expands visible `faceplate-partial.more-comments-partial` reply controls up to a 30-click/28s budget, rebuilds the parent/child tree from `shreddit-comment` attributes (`thingid`, `parentid`, `depth`, `score`, `author`), and renders rooted chains (`1`, `1.1`, `1.1.1`, ...) with omitted/unexpanded markers. Defaults: 10 top-level threads, up to 20 comments per root, max depth 5, 80 loaded comments, 18,000 chars (post capped at 4,000); very large threads truncate deepest/lowest-score branches with explicit markers.
 
 ## Troubleshooting HA Supervisor "no host internet connection"
 
